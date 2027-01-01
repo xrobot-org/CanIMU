@@ -8,6 +8,7 @@ depends: []
 // clang-format on
 
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -18,7 +19,10 @@ depends: []
 #include "database.hpp"
 #include "float_encoder.hpp"
 #include "latest_snapshot.hpp"
+#include "logger.hpp"
+#include "make_sync.hpp"
 #include "message.hpp"
+#include "mutex.hpp"
 #include "ramfs.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
@@ -92,7 +96,9 @@ class CanIMU
                               .quat_enabled = false,
                               .accl_enabled = false,
                               .gyro_enabled = true}),
-        cmd_file_(LibXR::RamFS::CreateFile("set_imu", CommandFunc, this))
+        cmd_file_(LibXR::RamFS::CreateFile("set_imu", CommandFunc, this)),
+        sync_write_(LibXR::MakeSync(uart_->Write,
+                                    std::chrono::milliseconds{kUartWriteTimeoutMs}))
   {
     ramfs.Add(cmd_file_);
 
@@ -391,9 +397,10 @@ class CanIMU
 
   LibXR::RamFS::File cmd_file_;
 
+  static constexpr uint32_t kUartWriteTimeoutMs = 5U;
   LibXR::Thread thread_uart_;
   LibXR::Thread thread_can_;
-  LibXR::Semaphore uart_write_sem_;
+  LibXR::SyncTimed<&LibXR::UART::Write> sync_write_;
 
   LibXR::Quaternion<float> quat_ = {1.0f, 0.0f, 0.0f, 0.0f};
   LibXR::EulerAngle<float> eulr_ = {0.0f, 0.0f, 0.0f};
@@ -497,7 +504,7 @@ class CanIMU
                             .stop_bits = 1});
 
     Data send_buffer = {};
-    LibXR::WriteOperation write_op(self->uart_write_sem_);
+    bool uart_write_failed = false;
 
     auto last_waskup_time = LibXR::Timebase::GetMilliseconds();
 
@@ -524,7 +531,16 @@ class CanIMU
             LibXR::CRC8::Calculate(reinterpret_cast<const uint8_t*>(&send_buffer),
                                    sizeof(Data) - sizeof(uint8_t));
 
-        self->uart_->Write(send_buffer, write_op);
+        if (self->sync_write_(LibXR::ConstRawData{&send_buffer, sizeof(send_buffer)}) ==
+            LibXR::ErrorCode::OK)
+        {
+          uart_write_failed = false;
+        }
+        else if (!uart_write_failed)
+        {
+          uart_write_failed = true;
+          XR_LOG_WARN("CanIMU: UART write failed.");
+        }
       }
 
       LibXR::Thread::SleepUntil(last_waskup_time, self->config_.data_.fb_cycle);
@@ -545,6 +561,18 @@ class CanIMU
     {
       if (self->config_.data_.can_enabled)
       {
+        Eigen::Matrix<float, 3, 1> gyro;
+        Eigen::Matrix<float, 3, 1> accl;
+        LibXR::EulerAngle<float> eulr;
+        LibXR::Quaternion<float> quat;
+        {
+          LibXR::Mutex::LockGuard lock(self->data_mutex_);
+          gyro = self->gyro_;
+          accl = self->accl_;
+          eulr = self->eulr_;
+          quat = self->quat_;
+        }
+
         classic_pack.type = LibXR::CAN::Type::STANDARD;
 
         using Encoder21 = LibXR::FloatEncoder<21>;
@@ -555,11 +583,6 @@ class CanIMU
               self->config_.data_.id + static_cast<uint32_t>(CanPackID::GYRO);
           Encoder21 encoder(-2000.0f * M_PI / 180.0f,
                             2000.0f * M_PI / 180.0f);  // rad/s
-          Eigen::Matrix<float, 3, 1> gyro;
-          {
-            LibXR::Mutex::LockGuard lock(self->data_mutex_);
-            gyro = self->gyro_;
-          }
           can_data3->data1 = encoder.Encode(gyro.x());
           can_data3->data2 = encoder.Encode(gyro.y());
           can_data3->data3 = encoder.Encode(gyro.z());
@@ -572,11 +595,6 @@ class CanIMU
           classic_pack.id =
               self->config_.data_.id + static_cast<uint32_t>(CanPackID::ACCL);
           Encoder21 encoder(-24.0f, 24.0f);  // ±24g
-          Eigen::Matrix<float, 3, 1> accl;
-          {
-            LibXR::Mutex::LockGuard lock(self->data_mutex_);
-            accl = self->accl_;
-          }
           can_data3->data1 = encoder.Encode(accl.x());
           can_data3->data2 = encoder.Encode(accl.y());
           can_data3->data3 = encoder.Encode(accl.z());
@@ -589,11 +607,6 @@ class CanIMU
           classic_pack.id =
               self->config_.data_.id + static_cast<uint32_t>(CanPackID::EULR);
           Encoder21 encoder(-M_PI, M_PI);  // Euler angles in rad
-          LibXR::EulerAngle<float> eulr;
-          {
-            LibXR::Mutex::LockGuard lock(self->data_mutex_);
-            eulr = self->eulr_;
-          }
           can_data3->data1 = encoder.Encode(eulr.Pitch());
           can_data3->data2 = encoder.Encode(eulr.Roll());
           can_data3->data3 = encoder.Encode(eulr.Yaw());
@@ -605,11 +618,6 @@ class CanIMU
           classic_pack.id =
               self->config_.data_.id + static_cast<uint32_t>(CanPackID::QUAT);
           constexpr float SCALE = static_cast<float>(INT16_MAX);  // int16_t scaling
-          LibXR::Quaternion<float> quat;
-          {
-            LibXR::Mutex::LockGuard lock(self->data_mutex_);
-            quat = self->quat_;
-          }
           can_data4->data[0] = static_cast<int16_t>(quat.w() * SCALE);
           can_data4->data[1] = static_cast<int16_t>(quat.x() * SCALE);
           can_data4->data[2] = static_cast<int16_t>(quat.y() * SCALE);
